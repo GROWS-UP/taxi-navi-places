@@ -1,0 +1,50 @@
+name: お店のデータの作成
+
+on:
+  schedule:
+    - cron: "23 18 3 * *" # 毎月4日 3:23（日本時間）。アプリは設定の期間（初期は2か月）ごとに新しい版を取りに来る
+  workflow_dispatch:
+    inputs:
+      prefs:
+        description: "作る都道府県（群馬県,埼玉県 / 関東 / all）"
+        default: "all"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-places
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PREFS: ${{ inputs.prefs || 'all' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: 前回の一覧（一部だけ作るとき、残りの都道府県を引き継ぐ）
+        run: |
+          mkdir -p out prev
+          if [ "$PREFS" != "all" ]; then
+            gh release download --dir prev --pattern 'manifest.json' --pattern '*.db.gz' || true
+            cp prev/* out/ 2>/dev/null || true
+          fi
+      - name: 作成
+        run: python build_places.py --prefs "$PREFS" --out out
+      - name: 公開（新しい版を「最新」にし、古い版は3つまで残す）
+        run: |
+          TAG="data-$(date -u +%Y%m%d-%H%M)"
+          gh release create "$TAG" out/*.db.gz out/manifest.json \
+            --title "お店のデータ $(date -u +%Y-%m-%d)" \
+            --notes "Overture Maps Foundation の places から作成（CDLA Permissive 2.0 / Apache 2.0）。対象：$PREFS" \
+            --latest
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | tail -n +4 | while read -r t; do
+            gh release delete "$t" --yes --cleanup-tag
+          done

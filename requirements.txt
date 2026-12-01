@@ -1,0 +1,4 @@
+overturemaps>=0.11
+pyarrow
+shapely>=2
+janome
