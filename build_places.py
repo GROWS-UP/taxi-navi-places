@@ -13,13 +13,15 @@
 ファイルの中身（アプリの PlaceData.kt と合わせる。変えるときは SCHEMA を上げる）:
   meta(k, v)  … schema / code / name / release / built_at / count
   place(id, name, key, yomi, cat, lat, lon)
+  signal(id, name, lat, lon)  … 信号（OpenStreetMap）。name は交差点名（ない物は空）。2026-12 に追加（schema は 1 のまま、無い古いファイルもある）
     key  … 名前を照合用に整えたもの（normalize_key）
     yomi … 名前の読み（IPADIC。端末の Kuromoji と同じ辞書）を整えたもの
     lat, lon … 緯度・経度 × 100000 の整数
 
-データの出典: Overture Maps Foundation（places は CDLA Permissive 2.0 / Apache 2.0）
+データの出典: Overture Maps Foundation（places は CDLA Permissive 2.0 / Apache 2.0）、
+            OpenStreetMap contributors（信号・交差点名、ODbL）
 """
-import argparse, datetime, gzip, hashlib, json, os, shutil, sqlite3, sys, time, unicodedata
+import argparse, datetime, gzip, hashlib, json, math, os, shutil, sqlite3, sys, time, unicodedata, urllib.parse, urllib.request
 
 import pyarrow.compute as pc
 from overturemaps import core
@@ -78,6 +80,56 @@ def reading(s: str) -> str:
     return normalize_key("".join(parts))
 
 
+OVERPASS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+]
+UA = "taxi-navi-places/1.0 (+https://github.com/GROWS-UP/taxi-navi-places)"
+
+
+def _dist(a, b):
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 2 * 6371008.8 * math.asin(min(1, math.sqrt(h)))
+
+
+def fetch_signals(code):
+    """OpenStreetMap の信号（highway=traffic_signals）を、その都道府県の範囲で取る。交差点名は name。
+    同じ交差点の上下線で別の点になっていることが多いので、25m 以内は1つにまとめる（名前のある方を残す）。
+    取れなければ None（データは信号なしで作る）。"""
+    q = f'[out:json][timeout:300];area["ISO3166-2"="{code}"]["admin_level"="4"]->.a;node["highway"="traffic_signals"](area.a);out;'
+    body = urllib.parse.urlencode({"data": q}).encode()
+    for attempt in range(6):
+        url = OVERPASS[attempt % len(OVERPASS)]
+        try:
+            req = urllib.request.Request(url, data=body, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=330) as r:
+                els = json.loads(r.read().decode("utf-8")).get("elements", [])
+            break
+        except Exception as e:
+            log(f"{code}: 信号の取得の失敗（{url.split('/')[2]}・{str(e)[:60]}）。少し待って次へ")
+            time.sleep(20 + attempt * 20)
+    else:
+        return None
+    pts = []
+    for e in els:
+        t = e.get("tags", {})
+        name = (t.get("name:ja") or t.get("name") or "").strip()
+        pts.append((e["lat"], e["lon"], name))
+    pts.sort(key=lambda p: (p[2] == "", p[0]))  # 名前のある物を先に
+    kept = []
+    grid = {}
+    for lat, lon, name in pts:
+        cell = (round(lat * 1000), round(lon * 1000))
+        near = [k for dx in (-1, 0, 1) for dy in (-1, 0, 1) for k in grid.get((cell[0] + dx, cell[1] + dy), [])]
+        if any(_dist((lat, lon), (kept[k][0], kept[k][1])) < 25 for k in near):
+            continue
+        grid.setdefault(cell, []).append(len(kept))
+        kept.append((lat, lon, name))
+    return kept
+
+
 def log(*a):
     print(datetime.datetime.now().strftime("%H:%M:%S"), *a, flush=True)
 
@@ -119,7 +171,29 @@ def region_polygons(codes, release):
     return found
 
 
-def build_one(code, bbox, geom, release, out_dir):
+def prev_signals(prev_dir, code):
+    """前の版のファイルから信号を読む（今回取れなかったときの代わり）"""
+    if not prev_dir:
+        return None
+    gz = os.path.join(prev_dir, f"{code}.db.gz")
+    if not os.path.exists(gz):
+        return None
+    tmp = gz + ".prev.db"
+    try:
+        with gzip.open(gz) as g, open(tmp, "wb") as f:
+            shutil.copyfileobj(g, f)
+        c = sqlite3.connect(tmp)
+        rows = c.execute("select lat, lon, name from signal").fetchall()
+        c.close()
+        return [(la / 1e5, lo / 1e5, n) for la, lo, n in rows] or None
+    except Exception:
+        return None
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def build_one(code, bbox, geom, release, out_dir, prev_dir=None):
     _, name, _, _ = BY_CODE[code]
     t0 = time.time()
     ds, flt = core._prepare_query("place", core._coerce_bbox(bbox), release, None, None, True)
@@ -157,10 +231,24 @@ def build_one(code, bbox, geom, release, out_dir):
         cat = r.get("basic_category") or ((r.get("taxonomy") or {}).get("primary")) or ""
         data.append((len(data) + 1, nm, k, reading(nm), cat, ilat, ilon))
     con.executemany("insert into place values(?,?,?,?,?,?,?)", data)
+    # 信号と交差点名（OpenStreetMap）
+    con.execute("create table signal(id integer primary key, name text not null, lat integer not null, lon integer not null)")
+    sig = fetch_signals(code)
+    if sig is None:
+        sig = prev_signals(prev_dir, code)
+        if sig is not None:
+            log(f"{name}: 信号は前の版の物を使用")
+    if sig is not None:
+        con.executemany("insert into signal values(?,?,?,?)",
+                        [(i + 1, n, round(la * 1e5), round(lo * 1e5)) for i, (la, lo, n) in enumerate(sig)])
+    con.execute("create index signal_lat on signal(lat)")
+    con.execute("create index place_lat on place(lat)")
+    nsig = len(sig) if sig is not None else -1
+    log(f"{name}: 信号 {nsig} 件（うち交差点名あり {sum(1 for s in sig if s[2]) if sig else 0} 件）")
     built = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {"schema": str(SCHEMA), "code": code, "name": name, "release": release,
-            "built_at": built, "count": str(len(data)),
-            "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0)"}
+            "built_at": built, "count": str(len(data)), "signals": str(nsig),
+            "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0); OpenStreetMap contributors (ODbL)"}
     con.executemany("insert into meta values(?,?)", list(meta.items()))
     con.commit()
     con.execute("vacuum")
@@ -174,7 +262,7 @@ def build_one(code, bbox, geom, release, out_dir):
     h = hashlib.sha256(open(gz, "rb").read()).hexdigest()
     log(f"{name}: {len(data)} 件 → {os.path.basename(gz)} {os.path.getsize(gz) / 1e6:.1f}MB"
         f"（展開後 {raw_size / 1e6:.1f}MB、{time.time() - t0:.0f} 秒）")
-    return {"code": code, "name": name, "file": os.path.basename(gz), "count": len(data),
+    return {"code": code, "name": name, "file": os.path.basename(gz), "count": len(data), "signals": nsig,
             "bytes": os.path.getsize(gz), "raw_bytes": raw_size, "sha256": h,
             "release": release, "built_at": built}
 
@@ -184,6 +272,7 @@ def main():
     ap.add_argument("--prefs", required=True, help="群馬県,埼玉県 / 関東 / all など（カンマ区切り）")
     ap.add_argument("--out", required=True, help="出力先のフォルダ")
     ap.add_argument("--release", default=None, help="Overture の版（省略時は最新）")
+    ap.add_argument("--prev", default=None, help="前の版の .db.gz があるフォルダ（信号が取れなかったときの代わり）")
     a = ap.parse_args()
     codes = resolve(a.prefs.replace("、", ",").split(","))
     os.makedirs(a.out, exist_ok=True)
@@ -200,10 +289,11 @@ def main():
     by = {p["code"]: p for p in manifest.get("prefs", [])}
     for code in codes:
         bbox, geom = polys[code]
-        by[code] = build_one(code, bbox, geom, release, a.out)
+        by[code] = build_one(code, bbox, geom, release, a.out, a.prev)
+        time.sleep(5)  # 公開の Overpass に負担をかけない
         manifest = {"schema": SCHEMA, "release": release,
                     "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0)",
+                    "source": "Overture Maps Foundation (CDLA-Permissive-2.0 / Apache-2.0); OpenStreetMap contributors (ODbL)",
                     "prefs": [by[c] for c in sorted(by)]}
         with open(mpath + ".tmp", "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=1)

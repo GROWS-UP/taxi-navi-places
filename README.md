@@ -8,10 +8,10 @@
 `https://github.com/GROWS-UP/taxi-navi-places/releases/latest/download`（アプリの初期値）。
 
 - `manifest.json` … 都道府県ごとの件数・大きさ・sha256・Overture の版
-- `JP-01.db.gz` 〜 `JP-47.db.gz` … 1都道府県につき1ファイル
+- `JP-01.db.gz` 〜 `JP-47.db.gz` … 1都道府県につき1ファイル（お店の place 表と、信号・交差点名の signal 表）
 
 ## 作り方
-GitHub Actions（`.github/workflows/build.yml`）が毎月4日に47都道府県すべてを作り、Releases に置く（古い版は3つまで）。
+GitHub Actions（`.github/workflows/build.yml`）が毎月4日に47都道府県すべてを作り（信号は公開の Overpass から。取れなければ前の版の物を使う）、Releases に置く（古い版は3つまで）。
 手で動かすときは Actions の「お店のデータの作成」→「Run workflow」。都道府県だけ作り直すこともできる（例：`群馬県,埼玉県`、`関東`）。
 
 ```
@@ -24,4 +24,5 @@ python build_places.py --prefs 群馬県,埼玉県 --out ./out
 
 ## データの出典とライセンス
 - Overture Maps Foundation（places）：CDLA Permissive 2.0（Foursquare 由来の物は Apache 2.0）
+- OpenStreetMap contributors（信号・交差点名）：ODbL 1.0。© OpenStreetMap contributors
 - このリポジトリのデータは上の条件のまま配る。出典を表示して使うこと

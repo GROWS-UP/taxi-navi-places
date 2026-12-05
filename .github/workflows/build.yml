@@ -29,15 +29,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - name: 前回の一覧（一部だけ作るとき、残りの都道府県を引き継ぐ）
+      - name: 前の版（一部だけ作るときは残りを引き継ぐ・信号が取れなかったときの代わり）
         run: |
           mkdir -p out prev
-          if [ "$PREFS" != "all" ]; then
-            gh release download --dir prev --pattern 'manifest.json' --pattern '*.db.gz' || true
-            cp prev/* out/ 2>/dev/null || true
-          fi
+          gh release download --dir prev --pattern 'manifest.json' --pattern '*.db.gz' || true
+          if [ "$PREFS" != "all" ]; then cp prev/* out/ 2>/dev/null || true; fi
       - name: 作成
-        run: python build_places.py --prefs "$PREFS" --out out
+        run: python build_places.py --prefs "$PREFS" --out out --prev prev
       - name: 公開（新しい版を「最新」にし、古い版は3つまで残す）
         run: |
           TAG="data-$(date -u +%Y%m%d-%H%M)"
